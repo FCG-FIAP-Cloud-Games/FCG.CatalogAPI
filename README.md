@@ -25,6 +25,8 @@ Microsserviço do FIAP Cloud Games responsável pelo catálogo de jogos, pedidos
 
 Users emite tokens; Catalog mantém jogos, pedidos e aquisições; Payments processa pagamentos e devolve o resultado por eventos. A validação JWT não realiza login nem uma consulta síncrona ao Users por requisição.
 
+O transporte de mensageria atual é o RabbitMQ. A decisão de entrega do consumer de pagamentos e a sinalização de falhas de publicação são independentes do broker, o que facilita uma futura troca de transporte. O mapa de publicadores, consumidores, contratos, mecanismos de confiabilidade e testes está em [`docs/mensageria.md`](docs/mensageria.md).
+
 ## 3. Pré-requisitos
 
 - Git e PowerShell; acesso aos repositórios.
@@ -529,6 +531,8 @@ O ACK de sucesso ocorre após commit. Falhas permanentes são transferidas diret
 
 Retry e fila de erro preservam os bytes originais, MessageId, CorrelationId, ContentType e os headers recebidos, atualizando os headers de tentativa/erro e adicionando os de correlação quando o evento foi lido, sem gerar EventId. O consumer confirma a publicação com `mandatory` e publisher confirms antes de ACK da entrega transferida. Se a transferência falhar, a entrega fica sem ACK e a conexão é recriada. Quedas entre publicação e ACK podem duplicar entregas; a Inbox protege os efeitos de negócio. Indisponibilidade do próprio broker mantém a entrega pendente até reconexão.
 
+A decisão sobre o destino de cada entrega (confirmar, reenfileirar para nova tentativa ou enviar à fila de erro) é tomada por `TratadorEntregaPagamento`, na Infrastructure, sem depender do broker: ele lê o evento, executa o processamento e devolve uma `DecisaoEntrega`. O `PaymentProcessedConsumer` apenas traduz essa decisão para operações do RabbitMQ (ACK, republicação com os headers de tentativa e erro). Na publicação, uma falha de confirmação do broker é sinalizada por `PublicacaoNaoConfirmadaException` (`Unroutable` ou `PublisherNack`) e registrada em `LastError` na Outbox. O mapa completo está em `docs/mensageria.md`.
+
 Logs incluem EventId, CorrelationId, PaymentId, OrderId, Status, tentativa e resultado, sem payload completo ou credenciais.
 
 ## 13. Testes automatizados
@@ -559,6 +563,27 @@ Alguns testes usam PostgreSQL e RabbitMQ reais. `CATALOG_TEST_CONNECTION` e `RAB
 Após configurar essas variáveis, execute `dotnet test`. Sem as variáveis necessárias, os respectivos testes externos são ignorados.
 
 Os testes de pagamento criam e removem bancos/filas de teste e verificam rollback, redelivery, ACK, retry, fila de erro e concorrência com o POST. Não aponte suas variáveis para o broker/banco de demonstração em uso.
+
+`TratadorEntregaPagamentoTests` (unitários, sem broker nem banco) cobrem a decisão de entrega: sucesso, duplicado, falha permanente, corpo ou content-type inválidos, tentativas transitórias e esgotamento, cancelamento e propagação do `CorrelationId`. `PayloadsDeExemploTests` verifica que os payloads de exemplo em `docs/test-payloads` respeitam o contrato lido pelo adapter.
+
+### Validação independente do consumo de pagamentos
+
+Permite validar o Catalog sem a PaymentsAPI. O script `tests/Publish-PaymentProcessed.ps1` publica um `PaymentProcessedEvent` (envelope MassTransit) no exchange `PaymentProcessedEvent` pela API de gerenciamento do RabbitMQ. Os arquivos em `docs/test-payloads` documentam o contrato. Use somente um ambiente de desenvolvimento descartável, e não o de demonstração em uso.
+
+Pré-requisitos: CatalogAPI em execução com o consumer habilitado (`RabbitMq__ConsumerEnabled=true`), PostgreSQL e RabbitMQ acessíveis, a API de gerenciamento do RabbitMQ (porta `15672` por padrão; use `-ApiUrl` se for outra) e as variáveis `RABBITMQ_USER` e `RABBITMQ_PASSWORD`. No macOS e no Linux, o script exige PowerShell (`pwsh`).
+
+1. Crie um pedido pelo Swagger (seção 11). Ele fica `PendingPayment`. Anote `OrderId`, `UserId`, `GameId` e o preço.
+2. Publique a aprovação. `Amount` e moeda precisam ser **iguais** aos do pedido:
+
+```powershell
+./tests/Publish-PaymentProcessed.ps1 -Status Approved -OrderId <pedido> -UserId <usuario> -GameId <jogo> -Amount <preco>
+```
+
+   Esperado: pedido `Paid` e jogo na biblioteca do usuário.
+3. Com outro pedido, publique `-Status Rejected`. Esperado: pedido `Rejected` e nenhuma aquisição.
+4. Repita um comando anterior com o **mesmo** `-EventId`. Esperado: nada muda (evento duplicado, protegido pela Inbox).
+
+Divergência de usuário, jogo, valor ou moeda, ou pedido inexistente, leva a mensagem à fila `catalog-payment-processed-error`; o motivo está no header `x-catalog-payment-error`.
 
 ### Interoperabilidade com o publisher Payments: pendência confirmada
 
@@ -653,6 +678,8 @@ O DNS `usersapi` da URL JWKS é resolvido dentro do namespace; o port-forward se
 | Pedido retorna 409 | Confira posse, pedido pendente, jogo inativo ou chave reutilizada para outro jogo. Consulte o pedido original. |
 | Pedido permanece PendingPayment | Confira Outbox habilitada, conectividade AMQP, permissões, filas/bindings de Payments e consumer Catalog. Health 200 não prova mensageria funcional. |
 | Publicação `Unroutable` | Falta uma fila/rota no exchange do evento. Provisione o destinatário; a Outbox mantém a tentativa pendente. |
+| `routed: false` ao publicar com `Publish-PaymentProcessed.ps1` | Nenhuma fila está ligada ao exchange `PaymentProcessedEvent`. Suba a CatalogAPI com `RabbitMq__ConsumerEnabled=true` (o consumer cria a fila `catalog-payment-processed` e o binding) ou confira o nome do exchange. |
+| Evento da validação independente foi para `catalog-payment-processed-error` | Leia o header `x-catalog-payment-error`. `PedidoInexistente`, `UserIdDivergente`, `GameIdDivergente`, `AmountDivergente` ou `CurrencyDivergente` indicam que os parâmetros do script não coincidem com o pedido criado. |
 | Biblioteca vazia | Confirme token do comprador, `Paid` e consumer. Criar pedido não concede o jogo. |
 | Swagger bloqueia retry | Mantenha conta/jogo e sessionStorage; após resultado desconhecido consulte/recupere o pedido. Não force nova intenção para contornar o bloqueio. |
 | Testes externos ignorados | Configure as conexões de teste descartáveis descritas na seção 13. |

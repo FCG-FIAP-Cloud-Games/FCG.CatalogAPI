@@ -15,8 +15,8 @@ public sealed class PaymentProcessedConsumer(IServiceScopeFactory scopes, IOptio
 {
     public const string AttemptHeader = "x-catalog-payment-attempt";
     public const string ErrorHeader = "x-catalog-payment-error";
-    public const int MaxAttempts = 3;
-
+    public const int MaxAttempts = TratadorEntregaPagamento.MaxAttempts;
+    private readonly TratadorEntregaPagamento tratador = new(scopes, logger);
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await Task.Yield();
@@ -75,58 +75,51 @@ public sealed class PaymentProcessedConsumer(IServiceScopeFactory scopes, IOptio
         finally { await session.CancelAsync(); }
     }
 
-    private async Task ProcessarEntregaAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken ct)
+private async Task ProcessarEntregaAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken ct)
+{
+    // O buffer de RabbitMQ.Client só é válido durante este callback.
+    var body = delivery.Body.ToArray();
+    var attempt = 1;
+    DecisaoEntrega decisao;
+    try
     {
-        // O buffer de RabbitMQ.Client só é válido durante este callback.
-        var body = delivery.Body.ToArray();
-        PaymentProcessedEvent? evento = null;
-        string? failure = null;
-        var attempt = 1;
-        var permanent = false;
-        try
-        {
-            attempt = LerTentativa(delivery.BasicProperties.Headers);
-            evento = AdaptadorPaymentProcessedEvent.Ler(body, delivery.BasicProperties.ContentType);
-            using var logScope = logger.BeginScope(new Dictionary<string, object>
-            {
-                ["CorrelationId"] = evento.CorrelationId, ["EventId"] = evento.EventId,
-                ["PaymentId"] = evento.PaymentId, ["OrderId"] = evento.OrderId, ["Status"] = evento.Status
-            });
-            await using var scope = scopes.CreateAsyncScope();
-            scope.ServiceProvider.GetRequiredService<ContextoCorrelacao>().DefinirRecebido(evento.CorrelationId);
-            var resultado = await scope.ServiceProvider.GetRequiredService<IProcessadorPagamento>().ExecutarAsync(evento, ct);
-            // O processador somente retorna após commit; falha no ACK pode causar redelivery idempotente.
-            await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
-            Log(evento, resultado.ToString(), attempt);
-            return;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (PagamentoInvalidoException ex) { failure = ex.Motivo; permanent = true; }
-        catch (Exception ex) { failure = ex.GetType().Name; }
-
-        var errorQueue = permanent || attempt >= MaxAttempts;
-        var properties = new BasicProperties(delivery.BasicProperties)
-        {
-            Persistent = true,
-            Headers = delivery.BasicProperties.Headers is null
-                ? new Dictionary<string, object?>()
-                : new Dictionary<string, object?>(delivery.BasicProperties.Headers)
-        };
-        properties.Headers[AttemptHeader] = errorQueue ? attempt : attempt + 1;
-        properties.Headers[ErrorHeader] = failure;
-        if (evento is not null)
-        {
-            properties.Headers["x-catalog-event-id"] = evento.EventId.ToString();
-            properties.Headers["x-catalog-correlation-id"] = evento.CorrelationId.ToString();
-        }
-        if (!errorQueue) await Task.Delay(TimeSpan.FromMilliseconds(200 * attempt), ct);
-        var destination = errorQueue ? options.Value.PaymentProcessedErrorQueue : options.Value.PaymentProcessedQueue;
-        // Publicação persistente com mandatory + publisher confirms. Se falhar, NÃO remove a original.
-        await channel.BasicPublishAsync("", destination, mandatory: true, basicProperties: properties, body: body, cancellationToken: ct);
-        await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
-        Log(evento, (errorQueue ? "FilaErro:" : "Retry:") + failure, attempt);
+        attempt = LerTentativa(delivery.BasicProperties.Headers);
+        decisao = await tratador.TratarAsync(body, delivery.BasicProperties.ContentType, attempt, ct);
+    }
+    catch (PagamentoInvalidoException ex) // somente a tentativa inválida chega aqui
+    {
+        decisao = DecisaoEntrega.Permanente(ex.Motivo, attempt);
     }
 
+    if (decisao.Acao == AcaoEntrega.Confirmar)
+    {
+        await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
+        Log(decisao.Evento, decisao.Detalhe, attempt);
+        return;
+    }
+
+    var errorQueue = decisao.Acao == AcaoEntrega.EnviarParaErro;
+    var properties = new BasicProperties(delivery.BasicProperties)
+    {
+        Persistent = true,
+        Headers = delivery.BasicProperties.Headers is null
+            ? new Dictionary<string, object?>()
+            : new Dictionary<string, object?>(delivery.BasicProperties.Headers)
+    };
+    properties.Headers[AttemptHeader] = decisao.Tentativa;
+    properties.Headers[ErrorHeader] = decisao.Detalhe;
+    if (decisao.Evento is { } evento)
+    {
+        properties.Headers["x-catalog-event-id"] = evento.EventId.ToString();
+        properties.Headers["x-catalog-correlation-id"] = evento.CorrelationId.ToString();
+    }
+    if (!errorQueue) await Task.Delay(TimeSpan.FromMilliseconds(200 * attempt), ct);
+    var destination = errorQueue ? options.Value.PaymentProcessedErrorQueue : options.Value.PaymentProcessedQueue;
+    // Publicação persistente com mandatory + publisher confirms. Se falhar, NÃO remove a original.
+    await channel.BasicPublishAsync("", destination, mandatory: true, basicProperties: properties, body: body, cancellationToken: ct);
+    await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
+    Log(decisao.Evento, (errorQueue ? "FilaErro:" : "Retry:") + decisao.Detalhe, attempt);
+}
     private static int LerTentativa(IDictionary<string, object?>? headers)
     {
         if (headers is null || !headers.TryGetValue(AttemptHeader, out var value)) return 1;
