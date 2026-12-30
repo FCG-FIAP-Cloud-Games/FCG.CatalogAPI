@@ -59,11 +59,17 @@ public sealed class RabbitMqPublisher(IOptions<RabbitMqOptions> options) : IPubl
             await channel.BasicPublishAsync(o.Exchange, "", mandatory: true,
                 basicProperties: properties, body: Encoding.UTF8.GetBytes(mensagem.Payload), cancellationToken: ct);
         }
+        catch (RabbitMQ.Client.Exceptions.PublishException pe)
+        {
+            await ResetAsync();
+            throw new PublicacaoNaoConfirmadaException(pe.IsReturn ? "Unroutable" : "PublisherNack");
+        }
         catch
         {
             await ResetAsync(); // Timeout/erro invalida o canal; próximo envio parte de estado conhecido.
             throw;
-        }
+        }        
+        
         finally { gate.Release(); }
     }
 

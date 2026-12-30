@@ -1,0 +1,13 @@
+{
+  "eventId": "3f1c2a9e-6d4b-4e7a-9c1d-8b5e0a7f2d41",
+  "correlationId": "c4e8b2d1-7a35-4f9e-8d62-1b0a9e3c5f77",
+  "occurredAt": "2026-12-19T12:10:00Z",
+  "version": 1,
+  "paymentId": "a7d3e5b9-2c18-4a60-b4f1-6e9d0c8a3b25",
+  "orderId": "9e2b7c4a-1d63-4f8e-a5b0-3c7d9e1f6a82",
+  "userId": "ae4b3272-d514-43cb-8763-91f1a5d8bc07",
+  "gameId": "574ad612-723c-4b4e-9f65-02f5a087ae54",
+  "amount": 149.90,
+  "currency": "BRL",
+  "status": "Rejected"
+}

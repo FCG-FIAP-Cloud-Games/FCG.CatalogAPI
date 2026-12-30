@@ -33,8 +33,7 @@ public sealed class EntregadorOutbox(IRepositorioOutbox repository, IPublicadorO
             catch (Exception ex)
             {
                 // Somente tipo técnico: mensagens de exceção podem conter credenciais/URI.
-                var erro = ex is RabbitMQ.Client.Exceptions.PublishException publication
-                    ? (publication.IsReturn ? "Unroutable" : "PublisherNack") : ex.GetType().Name;
+                var erro = ex is PublicacaoNaoConfirmadaException nao ? nao.Motivo : ex.GetType().Name;
                 gravado = await repository.FalhouAsync(m.Id, m.LockToken!.Value,
                     BackoffOutbox.Calcular(m.Attempts), erro, ct);
                 resultado = gravado ? "pendente: " + erro : "reserva perdida após falha";
