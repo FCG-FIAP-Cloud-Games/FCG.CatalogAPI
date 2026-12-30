@@ -94,6 +94,7 @@ Forneça as configurações por variáveis de ambiente. O `appsettings.Developme
 | `Jwt__JwksUri` | URL confiável do JWKS; vazia por padrão. Alternativa exclusiva ao PEM. |
 | `Jwt__JwksRefreshSeconds` | Atualização do cache; `60`, mínimo `5`. |
 | `Jwt__JwksMaxAgeSeconds` | Validade do cache; `900`, maior que o intervalo de atualização. |
+| `Gateway__PathBase` | Prefixo público do Gateway usado nos headers `Location`; vazio por padrão. Para o mapeamento `catalog`, configure `/catalog`. |
 | `ASPNETCORE_HTTP_PORTS` | No Dockerfile, `8080`; no host use `--urls` explicitamente. |
 
 PostgreSQL é necessário para os dados; RabbitMQ e Payments são necessários para concluir a compra. Para aceitar JWTs, configure **JWKS ou PEM**, nunca ambos. `Issuer` e `Audience` devem coincidir com Users. `RabbitMq__UseTls` não é uma opção implementada pelo Catalog, mesmo quando aparece no Compose; não a use como garantia de TLS.
@@ -434,7 +435,62 @@ No Swagger desta versão, o plugin gera e preserva a chave por intenção de com
 
 A resposta contém `gameId`, `title` e `acquiredAt`, ou uma lista vazia. Não há paginação nem endpoint público de concessão de jogos.
 
-## 11. Exemplo completo de utilização
+## 11. Acesso pelo AWS API Gateway
+
+O módulo isolado em [`terraform/catalog-gateway`](terraform/catalog-gateway) adiciona as rotas da Catalog a uma HTTP API existente e cria o mapeamento de domínio com a chave `catalog`. O tráfego é encaminhado por VPC Link ao listener de um ALB privado já existente, que deve apontar para as instâncias/containers da CatalogAPI. O módulo não cria API, domínio, stage, VPC Link, ALB, target group nem recursos de mensageria.
+
+Com domínio `https://api.example.com`, os endereços externos ficam:
+
+| Método | URL externa | Acesso |
+| --- | --- | --- |
+| GET | `/catalog/api/v1/jogos` | Público |
+| GET | `/catalog/api/v1/jogos/{id}` | Público |
+| POST | `/catalog/api/v1/jogos` | JWT, role `Administrador` |
+| PUT | `/catalog/api/v1/jogos/{id}` | JWT, role `Administrador` |
+| POST | `/catalog/api/v1/pedidos` | JWT; requer `Idempotency-Key` |
+| GET | `/catalog/api/v1/pedidos/{id}` | JWT; titular ou `Administrador` |
+| GET | `/catalog/api/v1/biblioteca` | JWT; sempre a biblioteca do próprio usuário |
+
+O mapeamento de domínio do API Gateway remove `/catalog` antes da seleção da rota, preservando os paths internos já usados pela Catalog. Configure a aplicação com `Gateway__PathBase=/catalog` para que os `Location` de criação de jogo e pedido também sejam válidos externamente. Não altere as rotas dos controllers nem habilite essa opção para uma instância sem o prefixo público.
+
+O módulo do Gateway não muda a mensageria. A implementação atual da Catalog publica e consome eventos por RabbitMQ/Outbox; este repositório não implementa transporte SNS/SQS. A integração descrita preserva o processamento assíncrono existente sem introduzir uma migração de broker.
+
+Exemplo de consumo do módulo em Terraform da infraestrutura compartilhada:
+
+```hcl
+module "catalog_gateway" {
+  source = "./FCG.CatalogAPI/terraform/catalog-gateway"
+
+  api_id          = aws_apigatewayv2_api.shared.id
+  stage_id        = aws_apigatewayv2_stage.shared.id
+  domain_name     = aws_apigatewayv2_domain_name.shared.domain_name
+  vpc_link_id     = aws_apigatewayv2_vpc_link.shared.id
+  integration_uri = aws_lb_listener.catalog.arn
+  api_mapping_key = "catalog"
+}
+```
+
+O stage, domínio customizado, listener e VPC Link devem existir e estar associados à mesma HTTP API/região. O stage deve habilitar `auto_deploy` ou a infraestrutura compartilhada deve publicar um deployment após mudanças nas rotas. O listener deve encaminhar para CatalogAPI na porta e protocolo configurados. Evite duplicar a propriedade das route keys em outro módulo Terraform; se elas já forem gerenciadas, migre/import suas rotas para um único estado Terraform. Execute `terraform init`, `terraform validate` e revise `terraform plan` no diretório raiz da infraestrutura que consome o módulo antes de aplicar.
+
+As rotas usam `authorization_type = "NONE"` deliberadamente: HTTP proxy encaminha o `Authorization: Bearer ...` original, e a Catalog valida assinatura, issuer, audience, `sub` e role. Não configure um authorizer que enfraqueça ou substitua as verificações do serviço. HTTP proxy também encaminha query string, método, corpo e headers da requisição; em particular, `X-Correlation-ID` e `Idempotency-Key` chegam à API sem transformação. Respostas, status HTTP, erros e o header `Location` são retornados pelo proxy. GET do catálogo permanece público; nenhum método de escrita é tornado público pela configuração do Gateway.
+
+Exemplo de pedido pelo domínio:
+
+```http
+POST https://api.example.com/catalog/api/v1/pedidos
+Authorization: Bearer <access-token>
+Idempotency-Key: <uuid-nao-vazio>
+X-Correlation-ID: <uuid-opcional>
+Content-Type: application/json
+
+{ "jogoId": "<guid-do-jogo>" }
+```
+
+Um sucesso inicial retorna `202 Accepted` e `Location: /catalog/api/v1/pedidos/{orderId}`. Repetir a chave segue as respostas já definidas pelo domínio (`202` enquanto pendente e `200` se terminal); validação e falhas mantêm seus status atuais, incluindo `400`, `401`, `403`, `404` e `409`. Use o token do próprio comprador na biblioteca.
+
+Os testes de integração existentes usam tokens RS256 locais e substituem repositórios/Outbox por fakes, cobrindo leitura pública, restrições administrativas, isolamento de pedido/biblioteca, idempotência e correlação sem UsersAPI, PaymentsAPI, broker ou Gateway compartilhado. A integração Terraform é aplicada na infraestrutura da conta AWS de destino; não é necessário iniciar essa infraestrutura para executar os testes .NET.
+
+## 12. Exemplo completo de utilização
 
 ### Pelo Swagger
 
@@ -490,7 +546,7 @@ Invoke-RestMethod "$catalogUrl/api/v1/biblioteca" -Headers $headersCompra
 
 Em timeout do POST, repita a mesma chamada com `$headersCompra` e `$corpoPedido`, sem gerar outra chave. Reexecutar o bloco completo cria outro jogo/intenção, portanto não é um procedimento de retry.
 
-## 12. Fluxo de compra e mensageria
+## 13. Fluxo de compra e mensageria
 
 ```text
 Comprador → Catalog → pedido PendingPayment + Outbox (mesma transação)
@@ -535,7 +591,7 @@ A decisão sobre o destino de cada entrega (confirmar, reenfileirar para nova te
 
 Logs incluem EventId, CorrelationId, PaymentId, OrderId, Status, tentativa e resultado, sem payload completo ou credenciais.
 
-## 13. Testes automatizados
+## 14. Testes automatizados
 
 Execute na raiz do Catalog, com SDK .NET 8. Sucesso exige ausência de falhas; confira também quantos testes foram ignorados, pois isso limita a cobertura realizada. Para executar sem acessar serviços externos, em uma sessão PowerShell dedicada, remova as variáveis que habilitam essas integrações:
 
@@ -572,7 +628,7 @@ Permite validar o Catalog sem a PaymentsAPI. O script `tests/Publish-PaymentProc
 
 Pré-requisitos: CatalogAPI em execução com o consumer habilitado (`RabbitMq__ConsumerEnabled=true`), PostgreSQL e RabbitMQ acessíveis, a API de gerenciamento do RabbitMQ (porta `15672` por padrão; use `-ApiUrl` se for outra) e as variáveis `RABBITMQ_USER` e `RABBITMQ_PASSWORD`. No macOS e no Linux, o script exige PowerShell (`pwsh`).
 
-1. Crie um pedido pelo Swagger (seção 11). Ele fica `PendingPayment`. Anote `OrderId`, `UserId`, `GameId` e o preço.
+1. Crie um pedido pelo Swagger (seção 12). Ele fica `PendingPayment`. Anote `OrderId`, `UserId`, `GameId` e o preço.
 2. Publique a aprovação. `Amount` e moeda precisam ser **iguais** aos do pedido:
 
 ```powershell
@@ -595,7 +651,7 @@ O script `tests/Invoke-PaymentsInterop.ps1` monta um executável temporário com
 
 O script exige `CATALOG_TEST_CONNECTION` e `RABBITMQ_TEST_CONNECTION`, verifica a versão de MassTransit e não foi executado nesta auditoria. A correção de código está fora do escopo deste README. Um executável compatível pode ser informado por `PAYMENTS_TEST_PUBLISHER`; o teste correspondente verifica o publisher, envelope, commit e ACK, não o fluxo HTTP/banco/Outbox completo do Payments.
 
-## 14. Execução no Kubernetes
+## 15. Execução no Kubernetes
 
 Os manifests consultados em `FCG-FIAP-Repo-Infra/k8s` definem o namespace `fcg-demo`, os Deployments `usersapi` e `catalogapi` e Services `ClusterIP` de mesmo nome, ambos na porta `8080`. A configuração Kubernetes difere do Compose:
 
@@ -659,7 +715,7 @@ Espere 200 e chaves públicas válidas. Abra [Swagger Users](http://localhost:50
 
 O DNS `usersapi` da URL JWKS é resolvido dentro do namespace; o port-forward serve ao cliente no host e não altera essa comunicação. `/health` depende do cache JWKS; `/health/live` não depende dele. Nenhum verifica banco ou RabbitMQ. Fora de Development, JWKS exige HTTPS, a flag de demonstração é recusada e Swagger Catalog fica desabilitado; produção requer uma configuração própria e migrations controladas separadamente.
 
-## 15. Troubleshooting
+## 16. Troubleshooting
 
 | Sintoma | Verificação / solução |
 | --- | --- |
@@ -682,7 +738,7 @@ O DNS `usersapi` da URL JWKS é resolvido dentro do namespace; o port-forward se
 | Evento da validação independente foi para `catalog-payment-processed-error` | Leia o header `x-catalog-payment-error`. `PedidoInexistente`, `UserIdDivergente`, `GameIdDivergente`, `AmountDivergente` ou `CurrencyDivergente` indicam que os parâmetros do script não coincidem com o pedido criado. |
 | Biblioteca vazia | Confirme token do comprador, `Paid` e consumer. Criar pedido não concede o jogo. |
 | Swagger bloqueia retry | Mantenha conta/jogo e sessionStorage; após resultado desconhecido consulte/recupere o pedido. Não force nova intenção para contornar o bloqueio. |
-| Testes externos ignorados | Configure as conexões de teste descartáveis descritas na seção 13. |
+| Testes externos ignorados | Configure as conexões de teste descartáveis descritas na seção 14. |
 
 Na pasta do Compose utilizado, `docker compose ps -a` e `docker compose logs --tail 100 catalogapi usersapi paymentsapi` ajudam no diagnóstico. No container avulso use `docker logs --tail 100 fcg-catalog-local`; em .NET acompanhe o terminal da API. Correlacione `OrderId`, `EventId` e `CorrelationId`, sem divulgar tokens, senhas ou payloads completos.
 

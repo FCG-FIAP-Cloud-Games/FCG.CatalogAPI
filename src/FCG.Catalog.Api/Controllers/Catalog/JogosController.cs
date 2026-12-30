@@ -44,7 +44,7 @@ public sealed class JogosController : ControllerBase
         var jogo = resultado.Jogo!;
         var resposta = ParaResposta(jogo);
 
-        return Created($"/api/v1/jogos/{jogo.Id}", resposta);
+        return Created($"{Request.PathBase}/api/v1/jogos/{jogo.Id}", resposta);
     }
 
     [HttpGet("{id:guid}")]

@@ -34,7 +34,9 @@ public sealed class PedidosController : ControllerBase
         var result = await handler.ExecutarAsync(Guid.Parse(User.FindFirst("sub")!.Value), request.JogoId, key, ct);
         if (result.Pedido is null) return Problem(statusCode: result.Codigo, detail: result.Erro);
         var response = RespostaPedido.De(result.Pedido);
-        return result.Codigo == 202 ? Accepted($"/api/v1/pedidos/{response.OrderId}", response) : Ok(response);
+        return result.Codigo == 202
+            ? Accepted($"{Request.PathBase}/api/v1/pedidos/{response.OrderId}", response)
+            : Ok(response);
     }
 
     [HttpGet("{id:guid}")]

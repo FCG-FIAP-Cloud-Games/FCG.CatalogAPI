@@ -72,6 +72,26 @@ public sealed class PedidosApiTests
         Assert.Equal(rejected.Id, (await terminal.Content.ReadFromJsonAsync<RespostaPedido>())!.OrderId);
     }
 
+    [Fact]
+    public async Task Accepted_location_includes_configured_gateway_path_base()
+    {
+        using var tokens = new CatalogFactory();
+        var fake = new PedidoFakes();
+        var game = new Jogo(Guid.NewGuid(), "Game", null, null, 12.34m);
+        fake.Jogos.Add(game);
+        using var originalFactory = WithFakes(tokens, fake);
+        using var factory = originalFactory.WithWebHostBuilder(builder =>
+            builder.UseSetting("Gateway:PathBase", "/catalog"));
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", tokens.Token(role: "Usuario"));
+
+        using var response = await Post(client, game.Id, Guid.NewGuid().ToString());
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var order = (await response.Content.ReadFromJsonAsync<RespostaPedido>())!;
+        Assert.Equal($"/catalog/api/v1/pedidos/{order.OrderId}", response.Headers.Location!.OriginalString);
+    }
+
     [Theory]
     [InlineData("missing-key", 400)]
     [InlineData("invalid-key", 400)]
