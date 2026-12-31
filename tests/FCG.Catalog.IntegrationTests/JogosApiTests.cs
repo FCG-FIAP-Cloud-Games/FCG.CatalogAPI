@@ -125,6 +125,24 @@ public sealed class JogosApiTests
     }
 
     [Fact]
+    public async Task Created_location_includes_configured_gateway_path_base()
+    {
+        using var tokens = new CatalogFactory();
+        using var factory = tokens.WithWebHostBuilder(builder =>
+            builder.UseSetting("Gateway:PathBase", "/catalog"));
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", tokens.Token());
+
+        using var response = await client.PostAsJsonAsync("/api/v1/jogos",
+            new { titulo = "Jogo via gateway", preco = 1m });
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var game = (await response.Content.ReadFromJsonAsync<RespostaJogo>())!;
+        Assert.Equal($"/catalog/api/v1/jogos/{game.Id}", response.Headers.Location!.OriginalString);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/v1/jogos/{game.Id}")).StatusCode);
+    }
+
+    [Fact]
     public async Task Swagger_lists_game_order_and_library_operations()
     {
         using var factory = new CatalogFactory();

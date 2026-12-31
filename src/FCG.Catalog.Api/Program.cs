@@ -51,6 +51,24 @@ var app = builder.Build();
 // O host e os workers só iniciam depois de o schema estar pronto.
 await app.PrepareLocalDemonstrationAsync();
 
+var gatewayPathBase = builder.Configuration["Gateway:PathBase"];
+if (!string.IsNullOrWhiteSpace(gatewayPathBase))
+{
+    if (!gatewayPathBase.StartsWith("/", StringComparison.Ordinal) || gatewayPathBase.EndsWith("/", StringComparison.Ordinal)
+        || gatewayPathBase.Contains('?') || gatewayPathBase.Contains('#'))
+    {
+        throw new InvalidOperationException(
+            "Gateway:PathBase deve começar com / e não pode terminar com / nem conter query ou fragmento.");
+    }
+
+    var pathBase = new PathString(gatewayPathBase);
+    app.Use((context, next) =>
+    {
+        context.Request.PathBase = pathBase;
+        return next();
+    });
+}
+
 app.UseMiddleware<FCG.Catalog.Api.CorrelationMiddleware>();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
